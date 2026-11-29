@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"html/template"
+	"io"
 	"log"
 	"net/http"
 	"os"
@@ -32,6 +33,7 @@ type Config struct {
 var (
 	config       Config
 	homeTemplate *template.Template
+	qrPNG        []byte
 )
 
 func loadConfig() (Config, error) {
@@ -63,6 +65,12 @@ func loadConfig() (Config, error) {
 
 	if cfg.BaseURL == "" {
 		return cfg, fmt.Errorf("BASE_URL is required in .env")
+	}
+
+	for _, value := range []string{cfg.BaseURL, cfg.Github, cfg.Facebook, cfg.Bluesky, cfg.Whatsapp} {
+		if strings.ContainsAny(value, "\r\n") {
+			return cfg, fmt.Errorf("contact URLs cannot contain line breaks")
+		}
 	}
 
 	return cfg, nil
@@ -142,6 +150,13 @@ func initTemplates() error {
         .btn:hover {
             background: #218838;
         }
+        .print-qr { display: none; }
+        @media print {
+            body, .container { background: white; padding: 0; box-shadow: none; }
+            .container { break-inside: avoid; }
+            button, .btn { display: none; }
+            .print-qr { display: block; margin: 1em auto; }
+        }
         @media (max-width: 600px) {
             body { padding: 10px; }
             .container { padding: 20px; }
@@ -157,15 +172,27 @@ func initTemplates() error {
     <div class="container">
         <h1>{{.Name}}</h1>
         <ul class="contact-list">
-            {{if .Email}}<li><strong>Email:</strong> <a href="mailto:{{.Email}}">{{.Email}}</a></li>{{end}}
+            {{if .Email}}<li><strong>Email:</strong> <a id="email" href="mailto:{{.Email}}">{{.Email}}</a> <button type="button" id="copy-email">Copy email</button></li>{{end}}
             {{if .Phone}}<li><strong>Phone:</strong> <a href="tel:{{.Phone}}">{{.Phone}}</a></li>{{end}}
             {{if .Bluesky}}<li><strong>Bluesky:</strong> <a href="{{.Bluesky}}" target="_blank" rel="noopener">Profile</a></li>{{end}}
             {{if .Github}}<li><strong>GitHub:</strong> <a href="{{.Github}}" target="_blank" rel="noopener">Profile</a></li>{{end}}
             {{if .Whatsapp}}<li><strong>WhatsApp:</strong> <a href="{{.Whatsapp}}" target="_blank" rel="noopener">Chat</a></li>{{end}}
             {{if .Facebook}}<li><strong>Facebook:</strong> <a href="{{.Facebook}}" target="_blank" rel="noopener">Profile</a></li>{{end}}
         </ul>
+        <img src="/qr" alt="Contact card QR code" width="160" height="160" class="print-qr">
+        <button type="button" onclick="window.print()">Print contact card</button>
         <a href="/contact.vcf" class="btn">Download Contact (vCard)</a>
     </div>
+    <script>
+        document.getElementById('copy-email')?.addEventListener('click', async function () {
+            try {
+                await navigator.clipboard.writeText(document.getElementById('email').textContent);
+                this.textContent = 'Copied';
+            } catch {
+                this.textContent = 'Select the email to copy it';
+            }
+        });
+    </script>
 </body>
 </html>
 `
@@ -202,6 +229,11 @@ func main() {
 
 	if err := initTemplates(); err != nil {
 		log.Fatalf("Template initialization error: %v", err)
+	}
+
+	qrPNG, err = qrcode.Encode(config.BaseURL, qrcode.Medium, 256)
+	if err != nil {
+		log.Fatalf("QR code generation error: %v", err)
 	}
 
 	log.Printf("Starting server with contact info for: %s", config.Name)
@@ -275,62 +307,45 @@ func homeHandler(w http.ResponseWriter, r *http.Request) {
 }
 
 func qrHandler(w http.ResponseWriter, _ *http.Request) {
-	png, err := qrcode.Encode(config.BaseURL, qrcode.Medium, 256)
-	if err != nil {
-		log.Printf("QR code generation error: %v", err)
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
-	}
 	w.Header().Set("Content-Type", "image/png")
 	w.Header().Set("Cache-Control", "public, max-age=3600")
-	_, _ = w.Write(png)
+	_, _ = w.Write(qrPNG)
 }
+
+var vcardEscapes = strings.NewReplacer("\\", "\\\\", "\r\n", "\\n", "\r", "\\n", "\n", "\\n", ",", "\\,", ";", "\\;")
 
 func vcardHandler(w http.ResponseWriter, _ *http.Request) {
 	var vcard strings.Builder
-	vcard.WriteString("BEGIN:VCARD\nVERSION:3.0\n")
-	vcard.WriteString(fmt.Sprintf("FN:%s\n", config.Name))
-
+	vcard.WriteString("BEGIN:VCARD\r\nVERSION:3.0\r\n")
+	name := vcardEscapes.Replace(config.Name)
+	fmt.Fprintf(&vcard, "FN:%s\r\nN:%s;;;;\r\n", name, name)
 	if config.Email != "" {
-		vcard.WriteString(fmt.Sprintf("EMAIL:%s\n", config.Email))
+		fmt.Fprintf(&vcard, "EMAIL:%s\r\n", vcardEscapes.Replace(config.Email))
 	}
 	if config.Phone != "" {
-		vcard.WriteString(fmt.Sprintf("TEL;TYPE=CELL:%s\n", config.Phone))
+		fmt.Fprintf(&vcard, "TEL;TYPE=CELL:%s\r\n", vcardEscapes.Replace(config.Phone))
 	}
-	if config.BaseURL != "" {
-		vcard.WriteString(fmt.Sprintf("URL:%s\n", config.BaseURL))
+	for _, value := range []string{config.BaseURL, config.Github, config.Facebook, config.Bluesky, config.Whatsapp} {
+		if value != "" {
+			fmt.Fprintf(&vcard, "URL:%s\r\n", value)
+		}
+	}
+	var notes []string
+	if config.Bluesky != "" {
+		notes = append(notes, "Bluesky: "+config.Bluesky)
 	}
 	if config.Github != "" {
-		vcard.WriteString(fmt.Sprintf("URL:%s\n", config.Github))
+		notes = append(notes, "GitHub: "+config.Github)
 	}
 	if config.Facebook != "" {
-		vcard.WriteString(fmt.Sprintf("URL:%s\n", config.Facebook))
+		notes = append(notes, "Facebook: "+config.Facebook)
 	}
-	if config.Bluesky != "" {
-		vcard.WriteString(fmt.Sprintf("URL:%s\n", config.Bluesky))
+	if len(notes) > 0 {
+		fmt.Fprintf(&vcard, "NOTE:%s\r\n", vcardEscapes.Replace(strings.Join(notes, "\n")))
 	}
-	if config.Whatsapp != "" {
-		vcard.WriteString(fmt.Sprintf("URL:%s\n", config.Whatsapp))
-	}
-
-	// Add notes for context
-	var notes strings.Builder
-	if config.Bluesky != "" {
-		notes.WriteString("Bluesky: " + config.Bluesky + "\\n")
-	}
-	if config.Github != "" {
-		notes.WriteString("GitHub: " + config.Github + "\\n")
-	}
-	if config.Facebook != "" {
-		notes.WriteString("Facebook: " + config.Facebook + "\\n")
-	}
-	if notes.Len() > 0 {
-		vcard.WriteString(fmt.Sprintf("NOTE:%s\n", notes.String()))
-	}
-
-	vcard.WriteString("END:VCARD")
+	vcard.WriteString("END:VCARD\r\n")
 
 	w.Header().Set("Content-Type", "text/vcard")
 	w.Header().Set("Content-Disposition", "attachment; filename=\"contact.vcf\"")
-	_, _ = w.Write([]byte(vcard.String()))
+	_, _ = io.WriteString(w, vcard.String())
 }

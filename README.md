@@ -13,7 +13,7 @@ A simple web application to share your personal contact information via QR code 
 
 ## Prerequisites
 
-- Go 1.25 or higher
+- Go 1.27.4 or higher
 - A `.env` file with your personal information (see Setup below)
 
 ## Setup
@@ -106,7 +106,7 @@ go build -o contactshare main.go
 | `GITHUB` | No | GitHub profile URL | "https://github.com/username" |
 | `WHATSAPP` | No | WhatsApp chat URL | "https://wa.me/1234567890" |
 | `FACEBOOK` | No | Facebook profile URL | "https://facebook.com/username" |
-| `BASE_URL` | No | Your domain URL | "https://info.base.com" |
+| `BASE_URL` | Yes | Your domain URL | "https://info.base.com" |
 | `PORT` | No | Server port (default: 8080) | "8080" |
 
 ## Deployment
